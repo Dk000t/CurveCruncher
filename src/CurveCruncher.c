@@ -6,15 +6,48 @@
 #include <errno.h>
 #include <sys/resource.h>
 #include <linux/limits.h>
+#include <fcntl.h>
 
 #define PROGRAM "./y-cruncher"
 #define RAM_PATH "/dev/shm/"
-#define BUFFER_SIZE 256
+#define SMT_FS_FILE "/sys/devices/system/cpu/smt/active"
+#define BUFFER_SIZE PATH_MAX + 256
 
-char RAM_CFG_PATH[PATH_MAX] = {0};
+char RAM_CFG_PATH[PATH_MAX];
 FILE *RAM_CFG = NULL;
 
 volatile sig_atomic_t stop_requested = 0;
+
+int check_smt(void) {
+    char buffer[4];
+    ssize_t r;
+    int fd = open(SMT_FS_FILE, O_RDONLY);
+
+    if (fd < 0) {
+        fprintf(stderr, "Error opening the SMT file\n");
+        return -1;
+    }
+
+    do {
+        r = read(fd, buffer, sizeof(buffer));
+    } while (r < 0 && errno == EINTR);
+
+    close(fd);
+
+    if (r <= 0) {
+        fprintf(stderr, "Error reading the SMT file\n");
+        return -1;
+    }
+
+    if (buffer[0] == '0') {
+        return 0;
+    }
+    if (buffer[0] == '1') {
+        return 1;
+    }
+
+    return -1;
+}
 
 void signal_handler(int sig) {
     stop_requested = 1;
@@ -59,11 +92,18 @@ char *load_file_to_buffer(const char *file, size_t *size) {
 
 int main (int argc, char **argv) {
     int opt;
-    int num_cores = sysconf(_SC_NPROCESSORS_ONLN);
-    int physical_cores = num_cores / 2;
-    int core_index = -1;
-    char command[BUFFER_SIZE] = {0};
+    char command[BUFFER_SIZE];
     char *FS_CFG = NULL;
+    int core_index = -1;
+
+    long num_cores = sysconf(_SC_NPROCESSORS_ONLN);
+
+    int smt = check_smt();
+    if (smt == -1) {
+        exit(EXIT_FAILURE);
+    }
+
+    int physical_cores = (smt) ? (int)(num_cores / 2L) : (int)num_cores;
 
     while ((opt = getopt(argc, argv, ":c:")) != -1) {
         switch (opt) {
@@ -145,6 +185,10 @@ int main (int argc, char **argv) {
 
     sigprocmask(SIG_SETMASK, &old_mask, NULL);
 
+    if(setpriority(PRIO_PROCESS, 0, -10) != 0) {
+        fprintf(stderr, "WARNING: unable to set process priority\n");
+    }
+
     while (!stop_requested) {
 
         core_index = (core_index + 1) % physical_cores;
@@ -161,10 +205,6 @@ int main (int argc, char **argv) {
             signal(SIGINT,  SIG_DFL);
             signal(SIGTERM, SIG_DFL);
             signal(SIGTSTP, SIG_DFL);
-
-            if(setpriority(PRIO_PROCESS, 0, -10) != 0) {
-                fprintf(stderr, "WARNING: unable to set process priority\n");
-            }
 
             execl(PROGRAM, PROGRAM, "config", RAM_CFG_PATH, (char*)NULL);
             fprintf(stderr, "Error: child process failed to execute task\n");
